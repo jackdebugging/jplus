@@ -83,6 +83,14 @@ struct SettingsPageView: View {
             case .general:
                 IssueListsSection()
                 StorageSection()
+                Section {
+                    GitHubConnectionEditor()
+                } header: {
+                    Text("GitHub · Create Branch")
+                } footer: {
+                    Text("The connection is saved for the current Jira account. Tokens are stored in the Keychain.")
+                        .foregroundStyle(.secondary)
+                }
                 AboutSection()
             case .appearance:
                 TextSizeSection()

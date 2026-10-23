@@ -343,6 +343,7 @@ private struct IssueDetailsPane: View {
     /// What happened with Send to Claude, Codex or Cursor when it needs
     /// saying: why it failed, or that the prompt was copied instead.
     @State private var agentNotice: (title: String, message: String)?
+    @State private var showsBranchCreator = false
     #if os(macOS)
     // Read only so the Ask AI menu updates when Settings › AI changes them.
     @AppStorage(CodingAgent.claude.showsKey, store: .standard) private var showsClaude = CodingAgent.claude.showsByDefault
@@ -389,10 +390,20 @@ private struct IssueDetailsPane: View {
                 .scaledFont(.callout)
                 }
 
-                if let development, !development.isEmpty {
-                    Divider()
-                    CollapsibleSection("Development", storageKey: "issuePane.development") {
-                        DevelopmentSection(development: development)
+                Divider()
+                CollapsibleSection("Development", storageKey: "issuePane.development") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            showsBranchCreator = true
+                        } label: {
+                            Label("Create Branch…", systemImage: "arrow.triangle.branch")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Create a GitHub branch from this issue")
+                        if let development, !development.isEmpty {
+                            DevelopmentSection(development: development)
+                        }
                     }
                 }
 
@@ -427,6 +438,9 @@ private struct IssueDetailsPane: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(agentNotice?.message ?? "")
+        }
+        .sheet(isPresented: $showsBranchCreator) {
+            CreateBranchView(issue: issue).id(issue.key)
         }
     }
 

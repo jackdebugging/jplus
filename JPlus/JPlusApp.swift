@@ -5,6 +5,7 @@ struct JPlusApp: App {
     @State private var session = SessionStore()
     @State private var settings = SettingsStore()
     @State private var releaseChecker = ReleaseChecker()
+    @State private var github = GitHubStore()
     @AppStorage(TextSize.storageKey) private var textSizeStep = TextSize.standardStep
     @AppStorage(AppFont.storageKey) private var appFont = AppFont.standard
     @AppStorage(SidebarSection.hiddenStorageKey) private var hiddenSidebarRaw = ""
@@ -25,10 +26,12 @@ struct JPlusApp: App {
                 .environment(session)
                 .environment(settings)
                 .environment(releaseChecker)
+                .environment(github)
                 .textSize(step: textSizeStep, font: appFont)
                 .task { await settings.load() }
                 .task { await session.restore() }
                 .task { releaseChecker.start() }
+                .task(id: session.currentAccountID) { await github.load(for: session.currentAccountID) }
                 .appSettings()
                 #if os(macOS)
                 .frame(minWidth: 480, minHeight: 360)
@@ -91,6 +94,8 @@ struct JPlusApp: App {
                 .environment(session)
                 .environment(releaseChecker)
                 .environment(updater)
+                .environment(github)
+
         }
         #endif
     }

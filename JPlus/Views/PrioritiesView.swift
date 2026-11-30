@@ -1083,10 +1083,19 @@ private struct PriorityItemRow: View {
             line
                 .contextMenu { menu }
                 .padding(.vertical, 10)
+                .padding(.horizontal, isEditing ? 10 : 0)
+                .background {
+                    if isEditing { PriorityEditFill(cornerRadius: 10) }
+                }
+                .overlay {
+                    if isEditing { PriorityEditBorder(cornerRadius: 10) }
+                }
+                .padding(.horizontal, isEditing ? -10 : 0)
             Divider()
                 .padding(.leading, Self.checkWidth + 12)
+                .opacity(isEditing ? 0 : 1)
         }
-        .background(isRevealed || isDropTargeted ? Color.accentColor.opacity(0.12) : .clear)
+        .background(!isEditing && (isRevealed || isDropTargeted) ? Color.accentColor.opacity(0.12) : .clear)
         .onDrop(of: ScreenshotImport.acceptedTypes, isTargeted: $isDropTargeted, perform: dropPhotos)
         .modifier(SwipeToRevealActions(
             isOpen: Binding(
@@ -1100,10 +1109,21 @@ private struct PriorityItemRow: View {
             actions: swipeActions
         ))
         #else
+        let hPad: CGFloat = isEditing ? 8 : 6
+        let vPad: CGFloat = isEditing ? 5 : 3
         line
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(rowFill, in: RoundedRectangle(cornerRadius: 6))
+            .padding(.horizontal, hPad)
+            .padding(.vertical, vPad)
+            .background {
+                if isEditing {
+                    PriorityEditFill(cornerRadius: 7)
+                } else {
+                    RoundedRectangle(cornerRadius: 6).fill(rowFill)
+                }
+            }
+            .overlay {
+                if isEditing { PriorityEditBorder(cornerRadius: 7) }
+            }
             .contentShape(Rectangle())
             .contextMenu { menu }
             .onDrop(of: ScreenshotImport.acceptedTypes, isTargeted: $isDropTargeted, perform: dropPhotos)
@@ -1117,8 +1137,9 @@ private struct PriorityItemRow: View {
                 if let menu = note.object as? NSMenu, ObjectIdentifier(menu) == openMenu { openMenu = nil }
             }
             // The padding is only for the highlight; keep the row in line with the rest.
-            .padding(.horizontal, -6)
-            .padding(.vertical, -3)
+            .padding(.horizontal, -hPad)
+            .padding(.vertical, -vPad)
+            .zIndex(isEditing ? 1 : 0)
         #endif
     }
 
@@ -1153,11 +1174,17 @@ private struct PriorityItemRow: View {
     /// the page laid out every comment several times over.
     private var line: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: Self.lineSpacing) {
-                check
-                text
-                if isBusy {
-                    ProgressView().controlSize(.mini)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: Self.lineSpacing) {
+                    check
+                    text
+                    if isBusy {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                if isEditing {
+                    PriorityEditHint(badge: "Editing", hints: [("↩", "save & next"), ("Esc", "done")])
+                        .padding(.leading, Self.checkWidth + Self.lineSpacing)
                 }
             }
             if !photos.isEmpty || !uploads.isEmpty {
@@ -1906,24 +1933,38 @@ private struct AddPriorityField: View {
     #if os(iOS)
     /// Reminders' "New Reminder" row, typed into in place.
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "plus.circle.fill")
-                .scaledFont(.title3)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: PriorityItemRow.checkWidth)
-            // Return adds it and stays for the next; the checkmark in the
-            // navigation bar adds it and closes the keyboard.
-            TextField("New \(itemName.capitalized)", text: Bindable(drafts).newPriority, axis: .vertical)
-                .lineLimit(1...4)
-                .focused($isFocused)
-                .linksPastedAddresses(in: Bindable(drafts).newPriority)
-                .onChange(of: text) { old, new in
-                    guard isReturnKeystroke(from: old, to: new) else { return }
-                    text = old
-                    add()
-                }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 12) {
+                Image(systemName: "plus.circle.fill")
+                    .scaledFont(.title3)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: PriorityItemRow.checkWidth)
+                // Return adds it and stays for the next; the checkmark in the
+                // navigation bar adds it and closes the keyboard.
+                TextField("New \(itemName.capitalized)", text: Bindable(drafts).newPriority, axis: .vertical)
+                    .lineLimit(1...4)
+                    .focused($isFocused)
+                    .linksPastedAddresses(in: Bindable(drafts).newPriority)
+                    .onChange(of: text) { old, new in
+                        guard isReturnKeystroke(from: old, to: new) else { return }
+                        text = old
+                        add()
+                    }
+            }
+            if isFocused {
+                PriorityEditHint(badge: "Adding", hints: [])
+                    .padding(.leading, PriorityItemRow.checkWidth + PriorityItemRow.lineSpacing)
+            }
         }
         .padding(.vertical, 10)
+        .padding(.horizontal, isFocused ? 10 : 0)
+        .background {
+            if isFocused { PriorityEditFill(cornerRadius: 10) }
+        }
+        .overlay {
+            if isFocused { PriorityEditBorder(cornerRadius: 10) }
+        }
+        .padding(.horizontal, isFocused ? -10 : 0)
         .id(Self.revealID)
         // The keyboard doesn't make room as a new priority grows a line, so
         // keep the field's last line in view.
@@ -1943,18 +1984,36 @@ private struct AddPriorityField: View {
     }
     #else
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "plus")
-                .foregroundStyle(.secondary)
-                .frame(width: PriorityItemRow.checkWidth)
-            TextField("Add a \(itemName)…", text: Bindable(drafts).newPriority, axis: .vertical)
-                .textFieldStyle(.plain)
-                .lineLimit(1...4)
-                .focused($isFocused)
-                .linksPastedAddresses(in: Bindable(drafts).newPriority)
-                .onSubmit { add() }
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: "plus")
+                    .foregroundStyle(isFocused ? Color.accentColor : .secondary)
+                    .frame(width: PriorityItemRow.checkWidth)
+                TextField("Add a \(itemName)…", text: Bindable(drafts).newPriority, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(1...4)
+                    .focused($isFocused)
+                    .linksPastedAddresses(in: Bindable(drafts).newPriority)
+                    .onSubmit { add() }
+                    .onEscape { isFocused = false }
+            }
+            if isFocused {
+                PriorityEditHint(badge: "Adding", hints: [("↩", "add"), ("Esc", "done")])
+                    .padding(.leading, PriorityItemRow.checkWidth + PriorityItemRow.lineSpacing)
+            }
         }
+        .padding(.horizontal, isFocused ? 8 : 0)
+        .padding(.vertical, isFocused ? 5 : 0)
+        .background {
+            if isFocused { PriorityEditFill(cornerRadius: 7) }
+        }
+        .overlay {
+            if isFocused { PriorityEditBorder(cornerRadius: 7) }
+        }
+        .padding(.horizontal, isFocused ? -8 : 0)
+        .padding(.vertical, isFocused ? -5 : 0)
         .padding(.top, 2)
+        .zIndex(isFocused ? 1 : 0)
     }
     #endif
 
@@ -1963,6 +2022,72 @@ private struct AddPriorityField: View {
         guard model.add(text, to: day) != nil else { return }
         text = ""
         if refocus { isFocused = true }
+    }
+}
+
+/// Elevated, softly tinted surface behind a priority cell while it is being
+/// edited, distinct from the flat hover highlight and plain resting row.
+private struct PriorityEditFill: View {
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        ZStack {
+            shape
+                .fill(Color.textBackground)
+                .shadow(color: .black.opacity(0.06), radius: 4, y: 1)
+            shape.fill(Color.accentColor.opacity(0.045))
+        }
+    }
+}
+
+/// Subtle accent border around an editing priority cell.
+private struct PriorityEditBorder: View {
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius)
+            .strokeBorder(Color.accentColor.opacity(0.40), lineWidth: 1)
+            .allowsHitTesting(false)
+    }
+}
+
+/// Compact inline badge and keyboard hints tucked beneath an active priority editor.
+private struct PriorityEditHint: View {
+    let badge: String
+    let hints: [(key: String, label: String)]
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 3) {
+                Image(systemName: "pencil")
+                Text(badge)
+            }
+            .scaledFont(.caption2.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.accentColor.opacity(0.11), in: Capsule())
+
+            #if os(macOS)
+            HStack(spacing: 8) {
+                ForEach(Array(hints.enumerated()), id: \.offset) { _, hint in
+                    HStack(spacing: 3) {
+                        Text(hint.key)
+                            .scaledFont(.caption2.weight(.medium))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 3.5))
+                            .overlay(RoundedRectangle(cornerRadius: 3.5).strokeBorder(.quaternary))
+                        Text(hint.label)
+                            .scaledFont(.caption2)
+                    }
+                }
+            }
+            .foregroundStyle(.secondary)
+            #endif
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -1984,13 +2109,33 @@ private struct NewPriorityRow: View {
     var body: some View {
         #if os(iOS)
         VStack(alignment: .leading, spacing: 0) {
-            line
-                .padding(.vertical, 10)
+            VStack(alignment: .leading, spacing: 5) {
+                line
+                PriorityEditHint(badge: "New", hints: [])
+                    .padding(.leading, PriorityItemRow.checkWidth + PriorityItemRow.lineSpacing)
+            }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .background { PriorityEditFill(cornerRadius: 10) }
+            .overlay { PriorityEditBorder(cornerRadius: 10) }
+            .padding(.horizontal, -10)
             Divider()
                 .padding(.leading, PriorityItemRow.checkWidth + 12)
+                .opacity(0)
         }
         #else
-        line
+        VStack(alignment: .leading, spacing: 5) {
+            line
+            PriorityEditHint(badge: "New", hints: [("↩", "add & next"), ("Esc", "cancel")])
+                .padding(.leading, PriorityItemRow.checkWidth + PriorityItemRow.lineSpacing)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background { PriorityEditFill(cornerRadius: 7) }
+        .overlay { PriorityEditBorder(cornerRadius: 7) }
+        .padding(.horizontal, -8)
+        .padding(.vertical, -5)
+        .zIndex(1)
         #endif
     }
 

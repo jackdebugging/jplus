@@ -370,9 +370,8 @@ private struct IssueDetailsPane: View {
                     }
                     // Always shown, so a version can be added to an issue without one.
                     field("Fix versions") { FixVersionsField(issue: issue, onChanged: onChanged) }
-                    if !fields.components.isEmpty {
-                        field("Components") { TagList(items: fields.components.map(\.name)) }
-                    }
+                    // Always shown, so a component can be added to an issue without one.
+                    field("Components") { ComponentsField(issue: issue, onChanged: onChanged) }
                     if !fields.labels.isEmpty {
                         field("Labels") { TagList(items: fields.labels) }
                     }
@@ -887,6 +886,138 @@ private struct FixVersionsPicker: View {
             saving.remove(version.id)
             if included { checked.remove(version.id) } else { checked.insert(version.id) }
             saveError = "Couldn't \(included ? "add" : "remove") \(version.name): \(error.localizedDescription)"
+        }
+    }
+}
+
+/// The issue's components. Click to check or uncheck components in a popover.
+private struct ComponentsField: View {
+    let issue: JiraIssue
+    let onChanged: () async -> Void
+
+    @State private var isEditing = false
+    /// The project's components, loaded when the popover first opens and kept for reopening.
+    @State private var projectComponents: [JiraComponent]?
+
+    var body: some View {
+        EditableFieldButton(help: "Change components", isEditing: $isEditing) {
+            if issue.fields.components.isEmpty {
+                Text("None").foregroundStyle(.secondary)
+            } else {
+                TagList(items: issue.fields.components.map(\.name))
+            }
+        } editor: {
+            ComponentsPicker(issue: issue, projectComponents: $projectComponents, onChanged: onChanged)
+        }
+    }
+}
+
+/// A checkbox per component of the issue's project. Each click is saved at once.
+private struct ComponentsPicker: View {
+    let issue: JiraIssue
+    @Binding var projectComponents: [JiraComponent]?
+    let onChanged: () async -> Void
+
+    @Environment(SessionStore.self) private var session
+    /// Checked by name, since that's all an issue's embedded components carry.
+    @State private var checked: Set<String> = []
+    @State private var saving: Set<String> = []
+    @State private var loadError: String?
+    @State private var saveError: String?
+
+    private static let maxUnscrolledRows = 12
+
+    /// The project's components, plus any the issue has that the project
+    /// no longer lists, by name.
+    private var names: [String] {
+        let all = Set((projectComponents ?? []).map(\.name)).union(issue.fields.components.map(\.name))
+        return all.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if projectComponents != nil {
+                if names.count > Self.maxUnscrolledRows {
+                    ScrollView { list }
+                        .frame(height: 360)
+                } else {
+                    list
+                }
+            } else if let loadError {
+                Label(loadError, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading components…").foregroundStyle(.secondary)
+                }
+                .padding(12)
+            }
+
+            if let saveError {
+                Divider()
+                Label(saveError, systemImage: "exclamationmark.triangle")
+                    .scaledFont(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+            }
+        }
+        .frame(width: 280, alignment: .leading)
+        .task { await start() }
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if names.isEmpty {
+                Text("This project has no components").foregroundStyle(.secondary)
+            }
+            ForEach(names, id: \.self) { name in
+                HStack(spacing: 8) {
+                    Toggle(name, isOn: Binding(
+                        get: { checked.contains(name) },
+                        set: { include in Task { await save(name, included: include) } }
+                    ))
+                    .checkboxToggleStyle()
+                    .disabled(saving.contains(name))
+                    Spacer(minLength: 8)
+                    if saving.contains(name) {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                .help(projectComponents?.first { $0.name == name }?.description ?? "")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func start() async {
+        checked = Set(issue.fields.components.map(\.name))
+        guard projectComponents == nil, let client = session.client else { return }
+        do {
+            projectComponents = try await client.components(projectKey: issue.projectKey)
+        } catch {
+            loadError = "Couldn't load components: \(error.localizedDescription)"
+        }
+    }
+
+    /// Checks or unchecks straight away, then saves; undone if Jira refuses.
+    private func save(_ name: String, included: Bool) async {
+        guard let client = session.client, !saving.contains(name) else { return }
+        saveError = nil
+        saving.insert(name)
+        if included { checked.insert(name) } else { checked.remove(name) }
+        do {
+            try await client.setComponent(named: name, included: included, onIssue: issue.key)
+            saving.remove(name)
+            await onChanged()
+        } catch {
+            saving.remove(name)
+            if included { checked.remove(name) } else { checked.insert(name) }
+            saveError = "Couldn't \(included ? "add" : "remove") \(name): \(error.localizedDescription)"
         }
     }
 }

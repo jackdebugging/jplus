@@ -209,6 +209,19 @@ struct JiraClient: Sendable {
         ])
     }
 
+    /// Every component of a project.
+    func components(projectKey: String) async throws -> [JiraComponent] {
+        try await get("/rest/api/3/project/\(projectKey)/components")
+    }
+
+    /// Adds or removes one component by name, leaving the issue's others as
+    /// they are, so concurrent changes to different components can't undo each other.
+    func setComponent(named name: String, included: Bool, onIssue key: String) async throws {
+        try await put("/rest/api/3/issue/\(key)", json: [
+            "update": ["components": [[included ? "add" : "remove": ["name": name]]]],
+        ])
+    }
+
     /// Renames an issue.
     func setSummary(_ summary: String, onIssue key: String) async throws {
         try await put("/rest/api/3/issue/\(key)", json: ["fields": ["summary": summary]])

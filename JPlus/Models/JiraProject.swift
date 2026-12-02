@@ -16,3 +16,10 @@ struct ProjectPage: Decodable, Sendable {
     let isLast: Bool
     let total: Int?
 }
+
+/// Element of `GET /rest/api/3/project/{key}/components`.
+struct JiraComponent: Decodable, Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+}

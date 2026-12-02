@@ -98,6 +98,11 @@ nonisolated final class DemoServer: @unchecked Sendable {
             let key = p[0]
             return ok(versions(of: key).map { versionJSON($0, counts: false) })
         }
+        if let p = match(method, parts, "GET rest/api/3/project/*/components") {
+            let key = p[0].uppercased()
+            let names = Set(state.issues.filter { $0.projectKey == key }.flatMap(\.components)).sorted()
+            return ok(names.map { ["id": $0, "name": $0] })
+        }
         if match(method, parts, "GET rest/api/3/issue/createmeta/*/issuetypes/*") != nil {
             let fields = ["summary", "description", "issuetype", "project", "priority", "assignee", "fixVersions", DemoData.teamFieldID]
             return ok(["fields": fields.map { ["fieldId": $0] }, "total": fields.count, "startAt": 0, "maxResults": 200])
@@ -395,6 +400,16 @@ nonisolated final class DemoServer: @unchecked Sendable {
             }
             if fields.keys.contains(DemoData.teamFieldID) {
                 issue.team = fields[DemoData.teamFieldID] as? String
+            }
+        }
+        if let changes = (json["update"] as? [String: Any])?["components"] as? [[String: Any]] {
+            for change in changes {
+                if let name = (change["add"] as? [String: Any])?["name"] as? String, !issue.components.contains(name) {
+                    issue.components.append(name)
+                }
+                if let name = (change["remove"] as? [String: Any])?["name"] as? String {
+                    issue.components.removeAll { $0 == name }
+                }
             }
         }
         if let changes = (json["update"] as? [String: Any])?["fixVersions"] as? [[String: Any]] {

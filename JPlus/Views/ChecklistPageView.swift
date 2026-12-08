@@ -1,15 +1,16 @@
 import SwiftUI
 
-/// The team's open product questions: one Confluence page holding a
-/// checklist, edited just as a day of Daily Priorities is. The page is the
-/// site's one "Product Questions" page until another is chosen by its link.
-struct ProductQuestionsView: View {
+/// One Confluence page holding a checklist (Product Questions, Standup),
+/// edited just as a day of Daily Priorities is. The page is the site's one
+/// page with the checklist's title until another is chosen by its link.
+struct ChecklistPageView: View {
+    let checklist: ChecklistPage
     let onOpenIssue: (String) -> Void
 
     @Environment(SessionStore.self) private var session
     @Environment(\.openURL) private var openURL
     /// Link to (or id of) the page, per account.
-    @AppStorage("productQuestionsPageURL") private var pageInput = ""
+    @AppStorage private var pageInput: String
     @State private var model = PrioritiesModel()
     @State private var drafts = PriorityDrafts()
     @State private var isChoosingPage = false
@@ -22,12 +23,18 @@ struct ProductQuestionsView: View {
     /// The item swiped open to show its actions, on iOS.
     @State private var swipedOpenID: String?
 
+    init(checklist: ChecklistPage, onOpenIssue: @escaping (String) -> Void) {
+        self.checklist = checklist
+        self.onOpenIssue = onOpenIssue
+        _pageInput = AppStorage(wrappedValue: "", checklist.storageKey)
+    }
+
     private var pageID: String? { PriorityNaming.pageID(from: pageInput) }
     private var page: PriorityDay? { model.shownDays.first }
 
     var body: some View {
         content
-            .navigationTitle("Product Questions")
+            .navigationTitle(checklist.confluenceTitle)
             .toolbar {
                 ToolbarItemGroup(placement: .secondaryAction) {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await model.reload() } }
@@ -42,7 +49,7 @@ struct ProductQuestionsView: View {
                     if let url = pageWebURL {
                         Button("Open in Confluence", systemImage: "safari") { openURL(url) }
                             .keyboardShortcut("o", modifiers: [.command, .shift])
-                            .help("Open the Product Questions page in Confluence (⇧⌘O)")
+                            .help("Open the \(checklist.confluenceTitle) page in Confluence (⇧⌘O)")
                     }
                 }
             }
@@ -64,17 +71,17 @@ struct ProductQuestionsView: View {
         return saved.hasPrefix("http") ? URL(string: saved) : nil
     }
 
-    /// Looks for the site's "Product Questions" page and uses it when
+    /// Looks for the site's page with the checklist's title and uses it when
     /// there's exactly one; otherwise asks the user to choose.
     private func findPage(using client: JiraClient) async {
         isFindingPage = true
         findFailureMessage = nil
         defer { isFindingPage = false }
         do {
-            if let page = try await PriorityNaming.findQuestionsPage(using: client) {
+            if let page = try await PriorityNaming.findPage(titled: checklist.confluenceTitle, using: client) {
                 pageInput = page.webURL(on: client.credentials.siteURL).absoluteString
             } else {
-                findFailureMessage = "No single \"\(PriorityNaming.questionsPageTitle)\" page was found on \(client.credentials.siteHost)."
+                findFailureMessage = "No single \"\(checklist.confluenceTitle)\" page was found on \(client.credentials.siteHost)."
             }
         } catch where error.isCancellation {
             return
@@ -86,13 +93,13 @@ struct ProductQuestionsView: View {
     @ViewBuilder
     private var content: some View {
         if pageID == nil, isFindingPage {
-            ProgressView("Finding the Product Questions page…")
+            ProgressView("Finding the \(checklist.confluenceTitle) page…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if pageID == nil {
             ScaledContentUnavailableView {
-                Label("Choose a Product Questions Page", systemImage: "questionmark.bubble")
+                Label("Choose a \(checklist.confluenceTitle) Page", systemImage: checklist.systemImage)
             } description: {
-                Text((findFailureMessage.map { $0 + " " } ?? "") + "Paste the link to the Confluence page that lists the questions as a checklist.")
+                Text((findFailureMessage.map { $0 + " " } ?? "") + "Paste the link to the Confluence page that lists \(checklist.itemsDescription) as a checklist.")
             } actions: {
                 Button("Choose Page…") {
                     pageDraft = pageInput
@@ -110,14 +117,14 @@ struct ProductQuestionsView: View {
                     }
                     VStack(alignment: .leading, spacing: 10) {
                         header(page)
-                        PriorityItemList(day: page, model: model, emptyText: "No questions yet.", canAdd: true,
-                                         itemName: "question", newItemSpot: $newItemSpot, swipedOpenID: $swipedOpenID)
+                        PriorityItemList(day: page, model: model, emptyText: checklist.emptyText, canAdd: true,
+                                         itemName: checklist.itemName, newItemSpot: $newItemSpot, swipedOpenID: $swipedOpenID)
                     }
                 }
             }
         } else if let message = model.errorMessage, !model.isLoading {
             ScaledContentUnavailableView {
-                Label("Couldn't Load Product Questions", systemImage: "exclamationmark.triangle")
+                Label("Couldn't Load \(checklist.confluenceTitle)", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(message)
             } actions: {
@@ -129,12 +136,12 @@ struct ProductQuestionsView: View {
                 }
             }
         } else {
-            ProgressView("Loading product questions…")
+            ProgressView(checklist.loadingText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    /// The page's title and how many of its questions are done.
+    /// The page's title and how many of its items are done.
     private func header(_ page: PriorityDay) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(page.title)
@@ -154,7 +161,7 @@ struct ProductQuestionsView: View {
 
     private var pageChooser: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Product Questions Page")
+            Text("\(checklist.confluenceTitle) Page")
                 .scaledFont(.headline)
             Text("Paste the Confluence page's link, e.g. …/wiki/spaces/VPE1/pages/123456.")
                 .scaledFont(.callout)

@@ -195,17 +195,21 @@ nonisolated struct PriorityCommentThread: Identifiable, Hashable, Sendable {
     var id: String { root.id }
 }
 
-/// One day's page under the Daily Priorities folder, named `yyyy-MM-dd`,
-/// or the Product Questions page, which has no day of its own.
+/// One day's page under the Daily Priorities folder, named `yyyy-MM-dd`;
+/// one day's section of a page whose days are its sections (Standup); or a
+/// checklist page like Product Questions, which has no day of its own.
 nonisolated struct PriorityDay: Identifiable, Hashable, Sendable {
     let pageID: String
     let title: String
     let day: Date
     var version: Int
+    /// The page's body, or for a section just the blocks under its heading.
     var document: ADFNode
     let webURL: URL
+    /// The heading's text when this is a section of a page, not a page.
+    let section: String?
 
-    var id: String { pageID }
+    var id: String { section.map { PriorityDayRef.sectionID(pageID: pageID, title: $0) } ?? pageID }
     var items: [PriorityItem] { document.taskItems }
     var openCount: Int { items.filter { !$0.isDone }.count }
     /// Each item's photos, by item id; items without any aren't in it.
@@ -218,17 +222,46 @@ nonisolated struct PriorityDay: Identifiable, Hashable, Sendable {
         version = page.version.number
         document = page.document
         webURL = page.webURL(on: siteURL)
+        section = nil
+    }
+
+    /// One dated section of a loaded page.
+    init(section: PrioritySection, of page: PriorityDay) {
+        pageID = page.pageID
+        title = section.title
+        day = section.day
+        version = page.version
+        document = page.document.sectionDocument(section)
+        webURL = page.webURL
+        self.section = section.title
+    }
+
+    /// The page's dated sections as days, newest first. A date with two
+    /// headings counts once, as its first.
+    var sectionDays: [PriorityDay] {
+        var seen: Set<String> = []
+        return document.daySections
+            .filter { seen.insert($0.title).inserted }
+            .sorted { $0.title > $1.title }
+            .map { PriorityDay(section: $0, of: self) }
     }
 }
 
-/// A day page found under the folder, before its body is loaded.
+/// A day page found under the folder, before its body is loaded, or a
+/// day's section of a page whose days are its sections.
 nonisolated struct PriorityDayRef: Identifiable, Hashable, Sendable {
     let pageID: String
     let title: String
     let day: Date
     let monthFolderID: String
+    /// A section of the page (titled by its heading), not a page of its own.
+    var isSection = false
 
-    var id: String { pageID }
+    var id: String { isSection ? Self.sectionID(pageID: pageID, title: title) : pageID }
+
+    /// How a day that's a section of a page is told apart from the page and
+    /// the page's other days.
+    static func sectionID(pageID: String, title: String) -> String { "\(pageID)#\(title)" }
 
     /// Works for any page id, without knowing the space key.
     func webURL(on siteURL: URL) -> URL {
@@ -275,7 +308,7 @@ nonisolated struct PrioritySearchMatch: Identifiable, Hashable, Sendable {
     let day: PriorityDay
     let items: [PriorityItem]
 
-    var id: String { day.pageID }
+    var id: String { day.id }
 }
 
 /// Which way search results run by day.
@@ -349,17 +382,13 @@ nonisolated enum PriorityNaming {
         return String(match.1)
     }
 
-    /// The Product Questions page: one page with a checklist like a day's,
-    /// shown under Daily Priorities. Found by title, like the folder.
-    static let questionsPageTitle = "Product Questions"
-
-    /// The site's one "Product Questions" page, or nil when there is none or
-    /// more than one, in which case the user picks.
-    static func findQuestionsPage(using client: JiraClient) async throws -> ConfluencePage? {
-        let results = try await client.confluenceSearch(cql: "type = page and title = \"\(questionsPageTitle)\"")
+    /// The site's one page titled `title` (Product Questions, Standup), or
+    /// nil when there is none or more than one, in which case the user picks.
+    static func findPage(titled title: String, using client: JiraClient) async throws -> ConfluencePage? {
+        let results = try await client.confluenceSearch(cql: "type = page and title = \"\(title)\"")
         let ids = results.compactMap { result -> String? in
             guard let content = result.content, content.type == "page",
-                  (content.title ?? result.title ?? "").caseInsensitiveCompare(questionsPageTitle) == .orderedSame
+                  (content.title ?? result.title ?? "").caseInsensitiveCompare(title) == .orderedSame
             else { return nil }
             return content.id
         }
@@ -379,7 +408,78 @@ nonisolated enum PriorityNaming {
     }
 }
 
+/// One day of a page whose days are its sections (Standup): a heading that
+/// reads `yyyy-MM-dd`, and the blocks under it up to the next such heading.
+nonisolated struct PrioritySection: Hashable, Sendable {
+    let title: String
+    let day: Date
+    /// The heading's index among the page's top-level blocks.
+    let heading: Int
+    /// The top-level blocks under the heading.
+    let blocks: Range<Int>
+}
+
 nonisolated extension ADFNode {
+    /// The heading a day's section starts with: the date as a day page is
+    /// titled, so the page reads the same in Confluence.
+    static func sectionHeading(_ title: String) -> ADFNode {
+        ADFNode(type: "heading", attrs: ["level": .number(2)], content: [ADFNode(type: "text", text: title)])
+    }
+
+    /// The day sections, in page order. Whatever comes before the first
+    /// dated heading belongs to none.
+    var daySections: [PrioritySection] {
+        let headings = children.indices.compactMap { index -> (index: Int, title: String, day: Date)? in
+            let block = children[index]
+            guard block.type == "heading" else { return nil }
+            let title = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard PriorityNaming.isDayTitle(title), let day = PriorityNaming.day(fromTitle: title) else { return nil }
+            return (index, title, day)
+        }
+        return headings.indices.map { position in
+            let heading = headings[position]
+            let end = position + 1 < headings.count ? headings[position + 1].index : children.count
+            return PrioritySection(title: heading.title, day: heading.day, heading: heading.index, blocks: (heading.index + 1)..<end)
+        }
+    }
+
+    /// A section's blocks as a document of their own.
+    func sectionDocument(_ section: PrioritySection) -> ADFNode {
+        ADFNode(type: "doc", attrs: attrs, content: Array(children[section.blocks]))
+    }
+
+    /// A copy with the blocks under the section titled `title` replaced by
+    /// those of `transform`'s result; nil when there's no such section.
+    func replacingSection(titled title: String, _ transform: (ADFNode) -> ADFNode) -> ADFNode? {
+        guard let section = daySections.first(where: { $0.title == title }) else { return nil }
+        var top = children
+        top.replaceSubrange(section.blocks, with: transform(sectionDocument(section)).children)
+        return ADFNode(type: type, text: text, attrs: attrs, marks: marks, content: top)
+    }
+
+    /// A copy without the section titled `title`, heading and all.
+    func removingSection(titled title: String) -> ADFNode {
+        guard let section = daySections.first(where: { $0.title == title }) else { return self }
+        var top = children
+        top.removeSubrange(section.heading..<section.blocks.upperBound)
+        return ADFNode(type: type, text: text, attrs: attrs, marks: marks, content: top)
+    }
+
+    /// A copy with a new day's section, its heading and then `blocks`, in
+    /// date order, newest first: before the first older day, or after the
+    /// last day (or whatever the page starts with) when none is older.
+    func insertingSection(titled title: String, blocks: [ADFNode]) -> ADFNode {
+        var top = children
+        let spot = daySections.first(where: { $0.title < title })?.heading ?? top.count
+        top.insert(contentsOf: [Self.sectionHeading(title)] + blocks, at: spot)
+        return ADFNode(type: type, text: text, attrs: attrs, marks: marks, content: top)
+    }
+
+    /// The image blocks under item `id`, as they are on the page.
+    func photoNodes(ofItem id: String) -> [ADFNode] {
+        photoBlocks.filter { $0.itemID == id }.map { children[$0.index] }
+    }
+
     /// Every task item in the document, in reading order.
     var taskItems: [PriorityItem] {
         if type == "taskItem", let id = attr("localId") {

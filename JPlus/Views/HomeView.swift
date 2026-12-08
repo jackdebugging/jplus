@@ -18,6 +18,8 @@ struct HomeView: View {
         case priorities
         /// Nested under Daily Priorities.
         case productQuestions
+        /// Nested under Daily Priorities.
+        case standup
         case version(VersionRoute)
         /// A Jira space (project), listed under Spaces.
         case space(JiraProject)
@@ -216,22 +218,22 @@ struct HomeView: View {
                     Label("Mentions", systemImage: "at")
                         .tag(SidebarItem.mentions)
                 }
-                if shows(.priorities), shows(.productQuestions) {
+                if shows(.priorities), !shownChecklists.isEmpty {
                     #if os(macOS)
                     DisclosureGroup(isExpanded: $prioritiesExpanded) {
-                        productQuestionsRow
+                        checklistRows
                     } label: {
                         prioritiesRow
                     }
                     #else
                     prioritiesRow
-                    productQuestionsRow
+                    checklistRows
                         .padding(.leading, 20)
                     #endif
                 } else if shows(.priorities) {
                     prioritiesRow
-                } else if shows(.productQuestions) {
-                    productQuestionsRow
+                } else {
+                    checklistRows
                 }
 
                 if shows(.spaces), !sidebarSpaces.isEmpty {
@@ -340,9 +342,16 @@ struct HomeView: View {
             .tag(SidebarItem.priorities)
     }
 
-    private var productQuestionsRow: some View {
-        Label("Product Qs", systemImage: "questionmark.bubble")
-            .tag(SidebarItem.productQuestions)
+    /// Product Qs and Standup, whichever aren't hidden.
+    private var shownChecklists: [ChecklistPage] {
+        ChecklistPage.allCases.filter { shows($0.sidebarSection) }
+    }
+
+    private var checklistRows: some View {
+        ForEach(shownChecklists, id: \.self) { checklist in
+            Label(checklist.sidebarTitle, systemImage: checklist.systemImage)
+                .tag(checklist.sidebarItem)
+        }
     }
 
     private var versionsRow: some View {
@@ -578,7 +587,11 @@ struct HomeView: View {
         case .priorities:
             PrioritiesView(onOpenIssue: pushIssue)
         case .productQuestions:
-            ProductQuestionsView(onOpenIssue: pushIssue)
+            ChecklistPageView(checklist: .productQuestions, onOpenIssue: pushIssue)
+                .id(ChecklistPage.productQuestions)
+        case .standup:
+            PrioritiesView(source: .sections(.standup), onOpenIssue: pushIssue)
+                .id(ChecklistPage.standup)
         case .account:
             AccountView(user: user)
         case .search:
@@ -672,6 +685,7 @@ struct HomeView: View {
         case .mentions: .mentions
         case .priorities: .priorities
         case .productQuestions: .productQuestions
+        case .standup: .standup
         case .account: .account
         case .search: .search
         case .versions: .versions
@@ -727,6 +741,7 @@ struct HomeView: View {
         case .mentions: return .mentions
         case .priorities: return .priorities
         case .productQuestions: return .productQuestions
+        case .standup: return .standup
         case .account: return .account
         case .search: return .search
         case .versions: return .versions
@@ -879,5 +894,21 @@ private struct SidebarVersionRow: View {
     private var helpText: String {
         guard let counts = version.issuesStatusForFixVersion, counts.total > 0 else { return version.name }
         return "\(version.name) · \(counts.done) of \(counts.total) done"
+    }
+}
+
+private extension ChecklistPage {
+    var sidebarSection: SidebarSection {
+        switch self {
+        case .productQuestions: .productQuestions
+        case .standup: .standup
+        }
+    }
+
+    var sidebarItem: HomeView.SidebarItem {
+        switch self {
+        case .productQuestions: .productQuestions
+        case .standup: .standup
+        }
     }
 }

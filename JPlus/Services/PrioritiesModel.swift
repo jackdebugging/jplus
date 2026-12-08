@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-/// Indexes the day pages under the Daily Priorities folder, loads the ones
+/// Indexes the day pages under the Daily Priorities folder (or the days of
+/// a page whose days are its sections, as Standup's are), loads the ones
 /// on screen, and writes edits back. An edit shows at once, and the save
 /// catches up. Every write re-reads the page first and saves over its
 /// current version, retrying if someone else saved in between, so two people
@@ -11,17 +12,26 @@ final class PrioritiesModel {
     /// The root folder, once loaded.
     private(set) var folder: ConfluenceFolder?
     /// Every day page under the folder, newest first. Titles only; bodies
-    /// load when a day is shown.
-    private(set) var index: [PriorityDayRef] = []
-    /// Loaded day pages by page id.
+    /// load when a day is shown. For a page whose days are its sections,
+    /// those days, read from the page.
+    var index: [PriorityDayRef] {
+        guard let sectionedPageID else { return folderIndex }
+        return (pages[sectionedPageID]?.sectionDays ?? []).map {
+            PriorityDayRef(pageID: $0.pageID, title: $0.title, day: $0.day, monthFolderID: "", isSection: true)
+        }
+    }
+    private var folderIndex: [PriorityDayRef] = []
+    /// Loaded pages by page id.
     private(set) var pages: [String: PriorityDay] = [:]
     /// Each loaded page's open comment threads, by page id; none until its
     /// comments have loaded.
     private(set) var commentThreads: [String: [PriorityCommentThread]] = [:]
     /// Comment authors by account id.
     private(set) var people: [String: JiraUser] = [:]
-    /// Days in the main pane, top first: the selected day, then each earlier
-    /// day loaded below it — the last few at first, more with Load Previous Day.
+    /// Ids of the days in the main pane, top first: the selected day, then
+    /// each earlier day loaded below it — the last few at first, more with
+    /// Load Previous Day. A day's id is its page's, or for a section of a
+    /// page the one `PriorityDayRef.sectionID` makes.
     private(set) var shownIDs: [String] = []
     private(set) var loadingPageIDs: Set<String> = []
     private(set) var isLoading = false
@@ -34,7 +44,7 @@ final class PrioritiesModel {
     private var saveQueue: [(id: UUID, save: PrioritySave)] = []
     /// True while a new day's page is being created.
     private(set) var isCreatingDay = false
-    /// Ids of day pages being archived.
+    /// Ids of days being archived, or for sections deleted.
     private(set) var archivingPageIDs: Set<String> = []
     /// Every day's page as search last read them, by page id.
     private(set) var searchDays: [String: PriorityDay] = [:]
@@ -59,6 +69,8 @@ final class PrioritiesModel {
     /// Set when the model shows one page on its own (Product Questions)
     /// rather than the days under a folder.
     private var singlePageID: String?
+    /// Set when the days are the dated sections of one page (Standup).
+    private(set) var sectionedPageID: String?
     /// Month folder titles → ids, from the last load.
     private var monthFolderIDs: [String: String] = [:]
     /// Writes run one after another, so edits to the same page don't race.
@@ -78,7 +90,25 @@ final class PrioritiesModel {
     var todayTitle: String { PriorityNaming.dayTitle(for: Date()) }
     var todayRef: PriorityDayRef? { ref(titled: todayTitle) }
     var selectedID: String? { shownIDs.first }
-    var shownDays: [PriorityDay] { shownIDs.compactMap { pages[$0] } }
+    var shownDays: [PriorityDay] {
+        guard let page = sectionedPage else { return shownIDs.compactMap { pages[$0] } }
+        let days = Dictionary(page.sectionDays.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return shownIDs.compactMap { days[$0] }
+    }
+
+    /// The page whose sections are the days, once loaded.
+    var sectionedPage: PriorityDay? { sectionedPageID.flatMap { pages[$0] } }
+
+    /// How many items the page has above its first dated heading, which no
+    /// day shows: added in Confluence without a date, say.
+    var undatedItemCount: Int {
+        guard let document = sectionedPage?.document else { return 0 }
+        let end = document.daySections.first?.heading ?? document.children.count
+        return document.children[..<end].reduce(0) { $0 + $1.taskItems.count }
+    }
+
+    /// Whether there's somewhere to start a day: the folder, or the page.
+    var canCreateDays: Bool { folder != nil || sectionedPage != nil }
 
     /// The change saving now, while one is.
     var saving: PrioritySave? { saveQueue.first?.save }
@@ -90,7 +120,8 @@ final class PrioritiesModel {
 
     /// The next earlier day after the last one shown.
     var previousRef: PriorityDayRef? {
-        guard let last = shownIDs.last, let position = index.firstIndex(where: { $0.pageID == last }) else { return nil }
+        let index = index
+        guard let last = shownIDs.last, let position = index.firstIndex(where: { $0.id == last }) else { return nil }
         let next = index.index(after: position)
         return next < index.endIndex ? index[next] : nil
     }
@@ -99,6 +130,12 @@ final class PrioritiesModel {
     func dayBefore(_ date: Date) -> PriorityDayRef? {
         let title = PriorityNaming.dayTitle(for: date)
         return index.first { $0.title < title }
+    }
+
+    /// Whether an item can go to today: today has started, and it's on
+    /// another day.
+    func canMoveToToday(from day: PriorityDay) -> Bool {
+        todayRef.map { $0.id != day.id } ?? false
     }
 
     /// The open comment threads on an item: those whose highlight is in its text.
@@ -127,6 +164,7 @@ final class PrioritiesModel {
         self.client = client
         self.folderID = folderID
         singlePageID = nil
+        sectionedPageID = nil
         generation += 1
         let myGeneration = generation
         isLoading = true
@@ -150,7 +188,7 @@ final class PrioritiesModel {
             guard myGeneration == generation else { return }
             self.folder = root
             monthFolderIDs = Dictionary(months.map { ($0.title, $0.id) }, uniquingKeysWith: { first, _ in first })
-            index = listed
+            folderIndex = listed
                 .flatMap { monthID, children in
                     children.compactMap { child -> PriorityDayRef? in
                         guard child.type == "page", PriorityNaming.isDayTitle(child.title),
@@ -183,6 +221,7 @@ final class PrioritiesModel {
     func load(client: JiraClient, pageID: String) async {
         self.client = client
         singlePageID = pageID
+        sectionedPageID = nil
         generation += 1
         let myGeneration = generation
         isLoading = true
@@ -193,7 +232,7 @@ final class PrioritiesModel {
             let page = try await client.confluencePage(id: pageID)
             guard myGeneration == generation else { return }
             let ref = PriorityDayRef(pageID: page.id, title: page.title, day: .distantPast, monthFolderID: "")
-            index = [ref]
+            folderIndex = [ref]
             shownIDs = [page.id]
             pages = [page.id: PriorityDay(page: page, day: ref.day, siteURL: client.credentials.siteURL)]
             commentThreads = commentThreads.filter { $0.key == page.id }
@@ -206,18 +245,53 @@ final class PrioritiesModel {
         }
     }
 
+    /// Shows a page whose days are its dated sections, newest first, each
+    /// edited as a day's page is. The whole page loads at once, so every
+    /// day is there; the main pane opens on the last few.
+    func load(client: JiraClient, sectionedPageID pageID: String) async {
+        self.client = client
+        singlePageID = nil
+        sectionedPageID = pageID
+        folderIndex = []
+        generation += 1
+        let myGeneration = generation
+        isLoading = true
+        errorMessage = nil
+        var cancelled = false
+        defer { if myGeneration == generation { isLoading = false; if !cancelled { hasLoaded = true } } }
+        do {
+            let page = try await client.confluencePage(id: pageID)
+            guard myGeneration == generation else { return }
+            pages = [page.id: PriorityDay(page: page, day: .distantPast, siteURL: client.credentials.siteURL)]
+            commentThreads = commentThreads.filter { $0.key == page.id }
+            // Keep what was on screen if it's still there; otherwise open the last few days.
+            let known = Set(index.map(\.id))
+            shownIDs = shownIDs.filter(known.contains)
+            if shownIDs.isEmpty { shownIDs = openingDayIDs }
+            await loadComments(page.id)
+        } catch where error.isCancellation {
+            cancelled = true
+        } catch {
+            guard myGeneration == generation else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
     /// The days the main pane opens with: the last few, starting from today
     /// or the latest day.
     private var openingDayIDs: [String] {
+        let index = index
         guard let first = todayRef ?? index.first,
-              let start = index.firstIndex(where: { $0.pageID == first.pageID }) else { return [] }
-        return index[start...].prefix(initialDayCount).map(\.pageID)
+              let start = index.firstIndex(where: { $0.id == first.id }) else { return [] }
+        return index[start...].prefix(initialDayCount).map(\.id)
     }
 
     func reload() async {
         guard let client else { return }
         if let singlePageID {
             await load(client: client, pageID: singlePageID)
+        } else if let sectionedPageID {
+            await load(client: client, sectionedPageID: sectionedPageID)
         } else {
             await load(client: client, folderID: folderID)
             // Search reads every day again too, once it has read them before.
@@ -229,17 +303,17 @@ final class PrioritiesModel {
     }
 
     /// Shows one day on its own, as picked from the day list.
-    func select(_ pageID: String) async {
-        guard selectedID != pageID || shownIDs.count > 1 else { return }
-        shownIDs = [pageID]
-        if pages[pageID] == nil { await loadDay(pageID) }
+    func select(_ dayID: String) async {
+        guard selectedID != dayID || shownIDs.count > 1 else { return }
+        shownIDs = [dayID]
+        if sectionedPageID == nil, pages[dayID] == nil { await loadDay(dayID) }
     }
 
     /// Adds the next earlier day below the ones shown.
     func loadPrevious() async {
         guard let ref = previousRef else { return }
-        shownIDs.append(ref.pageID)
-        if pages[ref.pageID] == nil { await loadDay(ref.pageID) }
+        shownIDs.append(ref.id)
+        if sectionedPageID == nil, pages[ref.pageID] == nil { await loadDay(ref.pageID) }
     }
 
     /// Loads a day's page and its comments side by side.
@@ -266,7 +340,7 @@ final class PrioritiesModel {
     /// Loads a page's open inline comments, each with its replies, and then
     /// who wrote them.
     private func loadComments(_ pageID: String) async {
-        guard let client, let ref = index.first(where: { $0.pageID == pageID }) else { return }
+        guard let client, let title = pages[pageID]?.title ?? index.first(where: { $0.pageID == pageID })?.title else { return }
         do {
             let roots = try await client.confluenceInlineComments(pageID: pageID)
             let replies = try await withThrowingTaskGroup(of: (String, [ConfluenceComment]).self) { group in
@@ -284,7 +358,7 @@ final class PrioritiesModel {
         } catch where error.isCancellation {
             return
         } catch {
-            errorMessage = "Couldn't load the comments on \(ref.title): \(error.localizedDescription)"
+            errorMessage = "Couldn't load the comments on \(title): \(error.localizedDescription)"
         }
     }
 
@@ -326,7 +400,7 @@ final class PrioritiesModel {
                                                        matchIndex: anchor.index, matchCount: anchor.count)
         // It's posted either way; the next load shows it if these fail.
         if let page = try? await client.confluencePage(id: day.pageID) {
-            var updated = PriorityDay(page: page, day: day.day, siteURL: client.credentials.siteURL)
+            var updated = PriorityDay(page: page, day: pages[day.pageID]?.day ?? day.day, siteURL: client.credentials.siteURL)
             updated.document = pendingEdits.filter { $0.pageID == day.pageID }.reduce(updated.document) { $1.transform($0) }
             pages[day.pageID] = updated
         }
@@ -358,7 +432,8 @@ final class PrioritiesModel {
     /// have edits that haven't saved yet, so that copy counts, unless search
     /// has read a newer version of it since.
     var searchableDays: [PriorityDay] {
-        index.compactMap { ref in
+        if let page = sectionedPage { return page.sectionDays }
+        return index.compactMap { ref in
             let shown = pages[ref.pageID]
             let read = searchDays[ref.pageID]
             guard let shown else { return read }
@@ -371,7 +446,7 @@ final class PrioritiesModel {
     /// in the last minute. Until it's done, search looks through the days
     /// already loaded.
     func loadSearchDays() async {
-        guard let client, singlePageID == nil, !index.isEmpty, !isLoadingSearch else { return }
+        guard let client, singlePageID == nil, sectionedPageID == nil, !index.isEmpty, !isLoadingSearch else { return }
         if let searchLoadedAt, ContinuousClock.now - searchLoadedAt < Self.searchFreshness { return }
         isLoadingSearch = true
         defer { isLoadingSearch = false }
@@ -399,6 +474,8 @@ final class PrioritiesModel {
     /// waiting to save). Its comments load after.
     func showFound(_ pageID: String) {
         shownIDs = [pageID]
+        // A section's page is loaded already.
+        guard sectionedPageID == nil else { return }
         if let read = searchDays[pageID], read.version > pages[pageID]?.version ?? 0,
            !pendingEdits.contains(where: { $0.pageID == pageID }) {
             pages[pageID] = read
@@ -414,21 +491,24 @@ final class PrioritiesModel {
 
     /// Creates the page for `date`, inside its month's folder (made if
     /// needed). Refuses a date that already has a page. With `copyingFrom`,
-    /// that day's unfinished items start the new page.
+    /// that day's unfinished items start the new page, after any items in
+    /// `startingWith`. With `show` the new day opens on its own.
     @discardableResult
-    func createDay(_ date: Date, copyingFrom source: PriorityDayRef? = nil) async -> Bool {
+    func createDay(_ date: Date, copyingFrom source: PriorityDayRef? = nil, startingWith firstItems: [ADFNode] = [],
+                   show: Bool = true) async -> Bool {
+        if sectionedPageID != nil { return await createSection(date, copyingFrom: source, startingWith: firstItems, show: show) }
         guard let client, let spaceID = folder?.spaceId else { return false }
         let title = PriorityNaming.dayTitle(for: date)
         if let existing = ref(titled: title) {
             errorMessage = "\(title) already exists."
-            await select(existing.pageID)
+            await select(existing.id)
             return false
         }
         isCreatingDay = true
         defer { isCreatingDay = false }
         errorMessage = nil
         do {
-            var items: [ADFNode] = []
+            var items = firstItems
             /// Copied items' photos, by the copy's id, to attach to the new page once it's made.
             var photoCopies: [(itemID: String, photos: [PriorityPhoto])] = []
             if let source {
@@ -459,6 +539,11 @@ final class PrioritiesModel {
             if let child = try await client.confluenceFolderChildren(id: monthID)
                 .first(where: { $0.type == "page" && $0.title == title }) {
                 insert(PriorityDayRef(pageID: child.id, title: title, day: date, monthFolderID: monthID))
+                // Items meant to start it go on the end of it instead.
+                if !firstItems.isEmpty {
+                    let added = write(page: child.id, itemID: nil, message: "Added to \(title)", showing: nil) { $0.appendingTaskItem(firstItems) }
+                    return await added?.value == true
+                }
                 errorMessage = "\(title) already exists."
                 await select(child.id)
                 return false
@@ -488,7 +573,7 @@ final class PrioritiesModel {
             insert(PriorityDayRef(pageID: page.id, title: title, day: date, monthFolderID: monthID))
             pages[page.id] = PriorityDay(page: page, day: date, siteURL: client.credentials.siteURL)
             commentThreads[page.id] = []
-            shownIDs = [page.id]
+            if show { shownIDs = [page.id] }
             if let photoNote { errorMessage = photoNote }
             return true
         } catch {
@@ -497,10 +582,92 @@ final class PrioritiesModel {
         }
     }
 
+    /// Adds a day's section to the page, in date order, newest first. With
+    /// `copyingFrom`, that day's unfinished items start it (after any in
+    /// `firstItems`), with their photos (the page has their files already)
+    /// but not their comments, which stay with the originals.
+    private func createSection(_ date: Date, copyingFrom source: PriorityDayRef?, startingWith firstItems: [ADFNode],
+                               show: Bool) async -> Bool {
+        guard let client, let pageID = sectionedPageID, pages[pageID] != nil else { return false }
+        let title = PriorityNaming.dayTitle(for: date)
+        if let existing = ref(titled: title) {
+            errorMessage = "\(title) already exists."
+            await select(existing.id)
+            return false
+        }
+        isCreatingDay = true
+        defer { isCreatingDay = false }
+        errorMessage = nil
+        // After the edits waiting to save, so the copies are of what's shown.
+        _ = await lastWrite?.value
+        var blocks = firstItems.isEmpty ? [] : [ADFNode.taskList(firstItems)]
+        if let source {
+            do {
+                let page = try await client.confluencePage(id: pageID)
+                if let section = page.document.daySections.first(where: { $0.title == source.title }) {
+                    let original = page.document.sectionDocument(section)
+                    let photos = original.photosByItem
+                    var copies: [(id: String, photos: [ADFNode])] = []
+                    var items: [ADFNode] = []
+                    for item in original.taskItems where !item.isDone {
+                        let copy = ADFNode.taskItem(item.contentWithoutComments)
+                        items.append(copy)
+                        if photos[item.id] != nil, let id = copy.attr("localId") {
+                            copies.append((id, original.photoNodes(ofItem: item.id)))
+                        }
+                    }
+                    if !items.isEmpty || !firstItems.isEmpty {
+                        var started = ADFNode(type: "doc", content: [ADFNode.taskList(firstItems + items)])
+                        for copy in copies {
+                            started = started.insertingPhotos(copy.photos, underItem: copy.id) ?? started
+                        }
+                        blocks = started.children
+                    }
+                }
+            } catch {
+                errorMessage = "Couldn't create \(title): \(error.localizedDescription)"
+                return false
+            }
+        }
+        let added = write(page: pageID, itemID: nil, message: "Started \(title)", showing: nil) { document in
+            // Someone else may have started it since; items meant to start it go on its end.
+            if let started = document.replacingSection(titled: title, { firstItems.isEmpty ? $0 : $0.appendingTaskItem(firstItems) }) {
+                return started
+            }
+            return document.insertingSection(titled: title, blocks: blocks)
+        }
+        if show { shownIDs = [PriorityDayRef.sectionID(pageID: pageID, title: title)] }
+        return await added?.value == true
+    }
+
+    /// Adds an item to the day for `date` (a day still to come, from the
+    /// day list), starting that day, its page or its section, when it
+    /// hasn't been. What's on screen stays. Ends with whether it saved.
+    @discardableResult
+    func add(_ text: String, toDay date: Date) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard client != nil, !trimmed.isEmpty else { return false }
+        let content = ADFNode.inlineContent(from: trimmed, siteURL: siteURL)
+        let shown = content.map(\.plainText).joined()
+        let item = ADFNode.taskItem(content)
+        let title = PriorityNaming.dayTitle(for: date)
+        guard let day = ref(titled: title) else {
+            return await createDay(date, startingWith: [item], show: false)
+        }
+        let saved = write(page: day.pageID, itemID: item.attr("localId"), message: "Added to \(title): \(shown.prefix(50))",
+                          showing: PrioritySave(change: .adding, text: shown, isDone: false)) { document in
+            guard day.isSection else { return document.appendingTaskItem([item]) }
+            // Its section, or a new one if it has gone since.
+            return document.replacingSection(titled: title) { $0.appendingTaskItem([item]) }
+                ?? document.insertingSection(titled: title, blocks: [ADFNode.taskList([item])])
+        }
+        return await saved?.value == true
+    }
+
     private func insert(_ ref: PriorityDayRef) {
-        index.removeAll { $0.title == ref.title }
-        index.append(ref)
-        index.sort { $0.title > $1.title }
+        folderIndex.removeAll { $0.title == ref.title }
+        folderIndex.append(ref)
+        folderIndex.sort { $0.title > $1.title }
     }
 
     // MARK: - Archiving a day
@@ -512,7 +679,13 @@ final class PrioritiesModel {
         guard let client else { return nil }
         do {
             let page = try await client.confluencePage(id: ref.pageID)
-            return PriorityDay(page: page, day: ref.day, siteURL: client.credentials.siteURL)
+            let day = PriorityDay(page: page, day: ref.day, siteURL: client.credentials.siteURL)
+            guard ref.isSection else { return day }
+            guard let found = day.sectionDays.first(where: { $0.title == ref.title }) else {
+                errorMessage = "\(ref.title) isn't on the page any more."
+                return nil
+            }
+            return found
         } catch {
             errorMessage = "Couldn't read \(ref.title): \(error.localizedDescription)"
             return nil
@@ -526,6 +699,7 @@ final class PrioritiesModel {
     /// this follows along for a while; past that, the day goes anyway, with
     /// a note that it may show again until Confluence is done.
     func archiveDay(_ ref: PriorityDayRef) async {
+        if ref.isSection { return await deleteSection(ref) }
         guard let client else { return }
         archivingPageIDs.insert(ref.pageID)
         defer { archivingPageIDs.remove(ref.pageID) }
@@ -556,7 +730,7 @@ final class PrioritiesModel {
         }
         errorMessage = task?.finished == true ? nil
             : "Confluence is still archiving \(ref.title), so it may show again on Refresh until that's done."
-        index.removeAll { $0.pageID == ref.pageID }
+        folderIndex.removeAll { $0.pageID == ref.pageID }
         pages[ref.pageID] = nil
         commentThreads[ref.pageID] = nil
         shownIDs.removeAll { $0 == ref.pageID }
@@ -566,6 +740,19 @@ final class PrioritiesModel {
                 for id in shownIDs where pages[id] == nil { group.addTask { await self.loadDay(id) } }
             }
         }
+    }
+
+    /// Takes a day's section, heading and all, off its page. The page's
+    /// history in Confluence keeps it, to restore from.
+    private func deleteSection(_ ref: PriorityDayRef) async {
+        archivingPageIDs.insert(ref.id)
+        defer { archivingPageIDs.remove(ref.id) }
+        let removed = write(page: ref.pageID, itemID: nil, message: "Removed \(ref.title)", showing: nil) { document in
+            document.removingSection(titled: ref.title)
+        }
+        shownIDs.removeAll { $0 == ref.id }
+        if shownIDs.isEmpty { shownIDs = openingDayIDs }
+        _ = await removed?.value
     }
 
     // MARK: - Edits
@@ -616,9 +803,13 @@ final class PrioritiesModel {
         let content = ADFNode.inlineContent(from: trimmed, siteURL: siteURL)
         let shown = content.map(\.plainText).joined()
         let item = ADFNode.taskItem(content, id: id)
+        let section = day.section
         write(page: day.pageID, itemID: id, message: "Added: \(shown.prefix(60))",
               showing: PrioritySave(change: .adding, text: shown, isDone: false)) { document in
-            itemID.flatMap { document.insertingTaskItem(item, after: $0) } ?? document.appendingTaskItem([item])
+            if let inserted = itemID.flatMap({ document.insertingTaskItem(item, after: $0) }) { return inserted }
+            // At the end of its day's section, or of the page when that's gone.
+            return section.flatMap { document.replacingSection(titled: $0) { $0.appendingTaskItem([item]) } }
+                ?? document.appendingTaskItem([item])
         }
         return id
     }
@@ -627,6 +818,7 @@ final class PrioritiesModel {
     /// one. Not one with comments, which can't move with it. Its photos'
     /// files are attached to today's page too, so they show there.
     func moveToToday(_ item: PriorityItem, from day: PriorityDay) async {
+        if day.section != nil { return moveToTodaysSection(item, from: day) }
         guard let today = todayRef, today.pageID != day.pageID, !hasComments(item, in: day) else { return }
         // One change on screen across both pages' saves, so the screen stays
         // locked in between.
@@ -650,6 +842,26 @@ final class PrioritiesModel {
         // Only off its own day once it's on today's, so a failed save can't lose it.
         guard await added?.value == true else { return }
         _ = await remove(item, from: day, showing: nil)?.value
+    }
+
+    /// Moves an item from an earlier day's section to today's, on the same
+    /// page, in one save. Its photos and comments come along: they're the
+    /// page's, and the comments hang on its text, which moves as it is.
+    private func moveToTodaysSection(_ item: PriorityItem, from day: PriorityDay) {
+        guard let today = todayRef, today.id != day.id, let page = pages[day.pageID] else { return }
+        let photos = page.document.photoNodes(ofItem: item.id)
+        let moved = ADFNode.taskItem(item.content, done: item.isDone, id: item.id)
+        write(page: day.pageID, itemID: item.id, message: "Moved from \(day.title) to \(today.title): \(item.plainText.prefix(40))",
+              showing: PrioritySave(change: .moving, text: item.plainText, isDone: item.isDone)) { document in
+            // Only when both are still there, so a move can't lose it.
+            guard document.daySections.contains(where: { $0.title == today.title }),
+                  document.taskItems.contains(where: { $0.id == item.id }) else { return document }
+            let removed = document.removingPhotos(ofItem: item.id).replacingTaskItems { current, node in current.id == item.id ? nil : node }
+            return removed.replacingSection(titled: today.title) { section in
+                let added = section.appendingTaskItem([moved])
+                return photos.isEmpty ? added : added.insertingPhotos(photos, underItem: item.id) ?? added
+            } ?? document
+        }
     }
 
     // MARK: - Photos

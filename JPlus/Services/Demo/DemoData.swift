@@ -627,6 +627,24 @@ nonisolated enum DemoData {
         pages.append(DemoPage(id: "1100", title: "Product Questions", parentID: "900",
                               version: 1, body: String(decoding: questionsJSON, as: UTF8.self)))
 
+        // Standup, beside Product Questions: one page, a dated section per
+        // workday, newest first.
+        let standupItems: [[ADF.Node]] = [
+            [ADF.task(["APP-121 heart rate fix is on staging; needs QA before Thursday"]),
+             ADF.task(["Blocked on the widgets design review with ", ADF.mention(ava), " (APP-140)"])],
+            [ADF.task(["2.6.0 release notes are out"], done: true),
+             ADF.task(["Blocked on the widgets design review with ", ADF.mention(ava), " (APP-140)"]),
+             ADF.task(["Pairing with ", ADF.mention(diego), " on the video cache (APP-111)"], done: true)],
+            [ADF.task(["Sprint planning moved to Tuesday"], done: true),
+             ADF.task(["OPS-7 token-based push needs an owner"])],
+        ]
+        let standup = ADF.doc(zip(workdays, standupItems).flatMap { date, items in
+            [ADF.heading(dayFormatter.string(from: date), level: 2), ADF.taskList(items)]
+        })
+        let standupJSON = (try? JSONSerialization.data(withJSONObject: standup, options: [.withoutEscapingSlashes])) ?? Data()
+        pages.append(DemoPage(id: "1101", title: "Standup", parentID: "900",
+                              version: 1, body: String(decoding: standupJSON, as: UTF8.self)))
+
         // Links between issues, so tickets show Blocks, Duplicates and Relates.
         func link(_ from: String, _ type: String, _ to: String) {
             guard let index = issues.firstIndex(where: { $0.key == from }) else { return }

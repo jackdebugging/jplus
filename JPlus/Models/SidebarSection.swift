@@ -2,7 +2,7 @@ import Foundation
 
 /// Sidebar rows that View > Show in Sidebar can hide.
 enum SidebarSection: String, CaseIterable, Identifiable {
-    case versions, myIssues, mentions, priorities, productQuestions, spaces, recentIssues
+    case versions, myIssues, mentions, priorities, standup, productQuestions, spaces, recentIssues
 
     var id: Self { self }
 
@@ -12,7 +12,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .myIssues: "My Issues"
         case .mentions: "Mentions"
         case .priorities: "Daily Priorities"
-        case .productQuestions: "Product Qs"
+        case .productQuestions: ChecklistPage.productQuestions.sidebarTitle
+        case .standup: ChecklistPage.standup.sidebarTitle
         case .spaces: "Spaces"
         case .recentIssues: "Recent Issues"
         }

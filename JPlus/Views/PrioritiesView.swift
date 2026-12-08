@@ -4,14 +4,16 @@ import SwiftUI
 /// shared folder (a `yyyy-MM` folder per month, a `yyyy-MM-dd` page per
 /// day). The main pane opens on the last three days, with earlier days loaded
 /// below them on request; the day list on the right holds every day.
+/// Standup shows the same way, from one page with a dated section per day.
 struct PrioritiesView: View {
+    let source: PrioritiesSource
     let onOpenIssue: (String) -> Void
 
     @Environment(SessionStore.self) private var session
     @Environment(\.openURL) private var openURL
-    /// Link to (or id of) the root folder, per account.
-    @AppStorage("prioritiesFolderURL") private var folderInput = ""
-    @AppStorage("prioritiesShowsDayList") private var showsDayListColumn = true
+    /// Link to (or id of) the root folder, or the page, per account.
+    @AppStorage private var folderInput: String
+    @AppStorage private var showsDayListColumn: Bool
     #if os(iOS)
     /// On iPhone and iPad the day list is a sheet, opened only when asked for.
     @State private var showsDayListSheet = false
@@ -60,13 +62,21 @@ struct PrioritiesView: View {
     /// Which way search results run by day.
     @AppStorage("prioritiesSearchOrder") private var searchOrder = PrioritySearchOrder.newestFirst
 
-    private var folderID: String? { PriorityNaming.folderID(from: folderInput) }
+    init(source: PrioritiesSource = .folder, onOpenIssue: @escaping (String) -> Void) {
+        self.source = source
+        self.onOpenIssue = onOpenIssue
+        _folderInput = AppStorage(wrappedValue: "", source.locationKey)
+        _showsDayListColumn = AppStorage(wrappedValue: true, source.showsDayListKey)
+    }
+
+    /// The folder's id, or for Standup the page's.
+    private var folderID: String? { source.locationID(from: folderInput) }
     private var search: PrioritySearch { PrioritySearch(searchText) }
 
     var body: some View {
         content
-            .navigationTitle("Daily Priorities")
-            .searchable(text: $searchText, prompt: "Search Priorities")
+            .navigationTitle(source.title)
+            .searchable(text: $searchText, prompt: source.searchPrompt)
             .searchFocused($isSearchFocused)
             .onChange(of: searchText) { revealed = nil }
             // Every day is read for search when one starts.
@@ -74,7 +84,7 @@ struct PrioritiesView: View {
                 if !search.isEmpty { await model.loadSearchDays() }
             }
             .adaptiveInspector(isPresented: Binding(get: { showsDayList && folderID != nil }, set: { showsDayList = $0 })) {
-                PriorityDayList(model: model)
+                PriorityDayList(model: model, source: source)
                     .lockedWhileSaving(model.saving != nil)
                     .inspectorColumnWidth(min: 180, ideal: 220, max: 320)
             }
@@ -85,8 +95,8 @@ struct PrioritiesView: View {
                         copiesOpenItems = false
                         isPickingNewDay = true
                     }
-                    .help("Start a day's priorities")
-                    .disabled(model.folder == nil || model.saving != nil)
+                    .help(source.newDayHelp)
+                    .disabled(!model.canCreateDays || model.saving != nil)
                     .popover(isPresented: $isPickingNewDay, arrowEdge: .bottom) { newDayPicker }
                     Button(showsDayList ? "Hide Days" : "Show Days", systemImage: usesDayListSheet ? "calendar" : "sidebar.right") {
                         showsDayList.toggle()
@@ -98,7 +108,8 @@ struct PrioritiesView: View {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await model.reload() } }
                         .keyboardShortcut("r", modifiers: .command)
                         .disabled(folderID == nil || model.saving != nil)
-                    Button("Choose Folder…", systemImage: "folder.badge.gearshape") {
+                    Button(source.isFolder ? "Choose Folder…" : "Choose Page…",
+                           systemImage: source.isFolder ? "folder.badge.gearshape" : "doc.badge.gearshape") {
                         folderDraft = folderInput
                         isChoosingFolder = true
                     }
@@ -107,7 +118,7 @@ struct PrioritiesView: View {
                     if let url = folderWebURL {
                         Button("Open in Confluence", systemImage: "safari") { openURL(url) }
                         .keyboardShortcut("o", modifiers: [.command, .shift])
-                        .help("Open the Daily Priorities folder in Confluence (⇧⌘O)")
+                        .help("Open the \(source.title) \(source.isFolder ? "folder" : "page") in Confluence (⇧⌘O)")
                     }
                 }
             }
@@ -115,14 +126,18 @@ struct PrioritiesView: View {
                 // Picking a day from the sheet shows it.
                 if usesDayListSheet { showsDayList = false }
                 // So does picking one while searching, with the matches highlighted.
-                if !search.isEmpty, let id = model.selectedID, id != revealed?.pageID {
-                    revealed = RevealedResult(pageID: id, itemID: nil)
+                if !search.isEmpty, let id = model.selectedID, id != revealed?.dayID {
+                    revealed = RevealedResult(dayID: id, itemID: nil)
                 }
             }
             .loadTask(id: folderID) {
                 guard let client = session.client else { return }
                 if let folderID {
-                    await model.load(client: client, folderID: folderID)
+                    if source.isFolder {
+                        await model.load(client: client, folderID: folderID)
+                    } else {
+                        await model.load(client: client, sectionedPageID: folderID)
+                    }
                 } else {
                     await findFolder(using: client)
                 }
@@ -130,21 +145,29 @@ struct PrioritiesView: View {
             .opensIssueLinksInApp(onOpenIssue)
     }
 
-    /// The loaded folder's own link, or the saved link if it is one.
+    /// The loaded folder's (or page's) own link, or the saved link if it is one.
     private var folderWebURL: URL? {
         if let folder = model.folder, let client = session.client { return folder.webURL(on: client.credentials.siteURL) }
+        if let page = model.sectionedPage { return page.webURL }
         let saved = folderInput.trimmingCharacters(in: .whitespacesAndNewlines)
         return saved.hasPrefix("http") ? URL(string: saved) : nil
     }
 
-    /// Looks for "Mobile App(s)" → "Daily Priorities" on the site and uses it
-    /// when there's exactly one; otherwise asks the user to choose.
+    /// Looks for "Mobile App(s)" → "Daily Priorities" on the site (or the
+    /// one page with Standup's title) and uses it when there's exactly one;
+    /// otherwise asks the user to choose.
     private func findFolder(using client: JiraClient) async {
         isFindingFolder = true
         findFailureMessage = nil
         defer { isFindingFolder = false }
         do {
-            if let folder = try await PriorityNaming.findFolder(using: client) {
+            if case .sections(let page) = source {
+                if let found = try await PriorityNaming.findPage(titled: page.confluenceTitle, using: client) {
+                    folderInput = found.webURL(on: client.credentials.siteURL).absoluteString
+                } else {
+                    findFailureMessage = "No single \"\(page.confluenceTitle)\" page was found on \(client.credentials.siteHost)."
+                }
+            } else if let folder = try await PriorityNaming.findFolder(using: client) {
                 folderInput = folder.webURL(on: client.credentials.siteURL).absoluteString
             } else {
                 findFailureMessage = "No \"\(PriorityNaming.folderTitle)\" folder was found inside a \"\(PriorityNaming.parentFolderTitle)s\" folder on \(client.credentials.siteHost)."
@@ -159,15 +182,17 @@ struct PrioritiesView: View {
     @ViewBuilder
     private var content: some View {
         if folderID == nil, isFindingFolder {
-            ProgressView("Finding the team's Daily Priorities folder…")
+            ProgressView(source.isFolder ? "Finding the team's Daily Priorities folder…" : "Finding the \(source.title) page…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if folderID == nil {
             ScaledContentUnavailableView {
-                Label("Choose a Daily Priorities Folder", systemImage: "checklist")
+                Label(source.isFolder ? "Choose a Daily Priorities Folder" : "Choose a \(source.title) Page", systemImage: source.systemImage)
             } description: {
-                Text((findFailureMessage.map { $0 + " " } ?? "") + "Paste the link to the Confluence folder that holds the team's daily lists. Each month gets a folder inside it and each day a page.")
+                Text((findFailureMessage.map { $0 + " " } ?? "") + (source.isFolder
+                    ? "Paste the link to the Confluence folder that holds the team's daily lists. Each month gets a folder inside it and each day a page."
+                    : "Paste the link to the Confluence page that holds the team's \(source.title.lowercased()). Each day gets a section on it, under a heading with the date."))
             } actions: {
-                Button("Choose Folder…") {
+                Button(source.isFolder ? "Choose Folder…" : "Choose Page…") {
                     folderDraft = folderInput
                     isChoosingFolder = true
                 }
@@ -175,22 +200,22 @@ struct PrioritiesView: View {
                     if let client = session.client { Task { await findFolder(using: client) } }
                 }
             }
-        } else if let message = model.errorMessage, model.index.isEmpty, model.folder == nil {
+        } else if let message = model.errorMessage, model.index.isEmpty, !model.canCreateDays {
             ScaledContentUnavailableView {
-                Label("Couldn't Load Priorities", systemImage: "exclamationmark.triangle")
+                Label("Couldn't Load \(source.isFolder ? "Priorities" : source.title)", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(message)
             } actions: {
                 Button("Try Again") { Task { await model.reload() } }
             }
         } else if model.isLoading && !model.hasLoaded {
-            ProgressView("Loading priorities…")
+            ProgressView("Loading \(source.isFolder ? "priorities" : source.title.lowercased())…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.index.isEmpty {
             ScaledContentUnavailableView {
-                Label("No Days Yet", systemImage: "checklist")
+                Label("No Days Yet", systemImage: source.systemImage)
             } description: {
-                Text("Start today's page to list the team's priorities.")
+                Text(source.isFolder ? "Start today's page to list the team's priorities." : "Start today to list the team's \(source.itemsName).")
             } actions: {
                 Button("New Day…") {
                     newDayDate = Date()
@@ -198,7 +223,7 @@ struct PrioritiesView: View {
                 }
             }
         } else if !search.isEmpty, revealed == nil {
-            PrioritySearchResults(model: model, search: search, text: searchText, order: $searchOrder, onOpen: openResult)
+            PrioritySearchResults(model: model, search: search, text: searchText, order: $searchOrder, source: source, onOpen: openResult)
         } else {
             days
         }
@@ -207,8 +232,8 @@ struct PrioritiesView: View {
     /// Shows a search result in its day, scrolled to it, with the matches
     /// still highlighted.
     private func openResult(_ item: PriorityItem, in day: PriorityDay) {
-        model.showFound(day.pageID)
-        revealed = RevealedResult(pageID: day.pageID, itemID: item.id)
+        model.showFound(day.id)
+        revealed = RevealedResult(dayID: day.id, itemID: item.id)
         isSearchFocused = false
     }
 
@@ -249,10 +274,18 @@ struct PrioritiesView: View {
         if let message = model.errorMessage {
             PriorityErrorLabel(message: message)
         }
+        if model.undatedItemCount > 0, let page = model.sectionedPage {
+            let count = model.undatedItemCount
+            HStack(spacing: 8) {
+                PriorityErrorLabel(message: "\(count) \(count == 1 ? source.itemName : source.itemsName) on the page \(count == 1 ? "isn't" : "aren't") under a date heading, so \(count == 1 ? "it doesn't" : "they don't") show here.")
+                Button("Open in Confluence") { openURL(page.webURL) }
+                    .linkButtonStyle()
+            }
+        }
         if model.todayRef == nil {
             HStack(spacing: 8) {
                 Image(systemName: "sun.max").foregroundStyle(.secondary)
-                Text("There's no page for today yet.").foregroundStyle(.secondary)
+                Text(source.isFolder ? "There's no page for today yet." : "Today isn't on the page yet.").foregroundStyle(.secondary)
                 Button("Start Today") {
                     Task { await model.createDay(Date()) }
                 }
@@ -261,10 +294,14 @@ struct PrioritiesView: View {
             .scaledFont(.callout)
         }
         ForEach(model.shownDays) { day in
-            daySection(day, isSelected: day.pageID == model.selectedID)
+            daySection(day, isSelected: day.id == model.selectedID)
+            // Sets the top day apart from the earlier ones under it.
+            if day.id == model.selectedID, model.shownIDs.count > 1 {
+                SquigglyDivider(title: "Earlier days")
+            }
         }
         if let loading = model.shownIDs.first(where: model.loadingPageIDs.contains),
-           let ref = model.index.first(where: { $0.pageID == loading }) {
+           let ref = model.index.first(where: { $0.id == loading }) {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
                 Text("Loading \(ref.title)…").foregroundStyle(.secondary)
@@ -296,8 +333,8 @@ struct PrioritiesView: View {
         VStack(alignment: .leading, spacing: 10) {
             dayHeader(day)
             PriorityItemList(day: day, model: model,
-                             emptyText: isSelected ? "Nothing listed yet." : "No priorities were listed.",
-                             canAdd: isSelected, newItemSpot: $newItemSpot, swipedOpenID: $swipedOpenID,
+                             emptyText: isSelected ? "Nothing listed yet." : "No \(source.itemsName) were listed.",
+                             canAdd: isSelected, itemName: source.itemName, newItemSpot: $newItemSpot, swipedOpenID: $swipedOpenID,
                              highlight: revealed == nil ? nil : search, revealedItemID: revealed?.itemID)
         }
     }
@@ -387,7 +424,7 @@ struct PrioritiesView: View {
                         .foregroundStyle(.orange)
                     Button("Open It") {
                         isPickingNewDay = false
-                        Task { await model.select(existing.pageID) }
+                        Task { await model.select(existing.id) }
                     }
                     .linkButtonStyle()
                 }
@@ -417,20 +454,21 @@ struct PrioritiesView: View {
 
     private var folderChooser: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Daily Priorities Folder")
+            Text(source.isFolder ? "Daily Priorities Folder" : "\(source.title) Page")
                 .scaledFont(.headline)
-            Text("Paste the Confluence folder's link, e.g. …/wiki/spaces/VPE1/folder/123456.")
+            Text(source.isFolder ? "Paste the Confluence folder's link, e.g. …/wiki/spaces/VPE1/folder/123456."
+                                 : "Paste the Confluence page's link, e.g. …/wiki/spaces/VPE1/pages/123456.")
                 .scaledFont(.callout)
                 .foregroundStyle(.secondary)
-            TextField("Folder link", text: $folderDraft)
+            TextField(source.isFolder ? "Folder link" : "Page link", text: $folderDraft)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(saveFolder)
             HStack {
                 Spacer()
                 Button("Cancel") { isChoosingFolder = false }
-                Button("Use Folder", action: saveFolder)
+                Button(source.isFolder ? "Use Folder" : "Use Page", action: saveFolder)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(PriorityNaming.folderID(from: folderDraft) == nil)
+                    .disabled(source.locationID(from: folderDraft) == nil)
             }
         }
         .padding(16)
@@ -438,9 +476,84 @@ struct PrioritiesView: View {
     }
 
     private func saveFolder() {
-        guard PriorityNaming.folderID(from: folderDraft) != nil else { return }
+        guard source.locationID(from: folderDraft) != nil else { return }
         folderInput = folderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         isChoosingFolder = false
+    }
+}
+
+/// Where a priorities screen's days are: the pages under the Daily
+/// Priorities folder, or the dated sections of one page (Standup).
+enum PrioritiesSource: Hashable {
+    case folder
+    case sections(ChecklistPage)
+
+    var isFolder: Bool { self == .folder }
+
+    var title: String {
+        switch self {
+        case .folder: "Daily Priorities"
+        case .sections(let page): page.confluenceTitle
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .folder: "checklist"
+        case .sections(let page): page.systemImage
+        }
+    }
+
+    var searchPrompt: String {
+        switch self {
+        case .folder: "Search Priorities"
+        case .sections(let page): "Search \(page.confluenceTitle)"
+        }
+    }
+
+    var newDayHelp: String {
+        switch self {
+        case .folder: "Start a day's priorities"
+        case .sections(let page): "Start a day's \(page.confluenceTitle.lowercased())"
+        }
+    }
+
+    /// What one item is called: "priority", "topic".
+    var itemName: String {
+        switch self {
+        case .folder: "priority"
+        case .sections(let page): page.itemName
+        }
+    }
+
+    var itemsName: String {
+        switch self {
+        case .folder: "priorities"
+        case .sections(let page): page.itemName + "s"
+        }
+    }
+
+    /// Where the folder's or page's link is kept, per account.
+    var locationKey: String {
+        switch self {
+        case .folder: "prioritiesFolderURL"
+        case .sections(let page): page.storageKey
+        }
+    }
+
+    var showsDayListKey: String {
+        switch self {
+        case .folder: "prioritiesShowsDayList"
+        case .sections(let page): "\(page.rawValue)ShowsDayList"
+        }
+    }
+
+    /// The folder's id (or page's) in a link, or a bare id.
+    func locationID(from input: String) -> String? {
+        switch self {
+        case .folder: PriorityNaming.folderID(from: input)
+        case .sections: PriorityNaming.pageID(from: input)
+        }
     }
 }
 
@@ -470,14 +583,14 @@ struct NewItemSpot: Equatable {
 /// A search result picked to see in its day: the day, and the item when
 /// one was picked rather than the day from the list.
 struct RevealedResult: Equatable {
-    let pageID: String
+    let dayID: String
     let itemID: String?
 }
 
 /// The scrolling pane priorities show in, up to a readable width. A change
 /// saving locks it until it's saved, with what's saving shown at the
 /// bottom; a field already being typed in keeps its focus, so nothing typed
-/// is lost. Daily Priorities and Product Questions both show in one.
+/// is lost. Daily Priorities, Standup and Product Questions all show in one.
 struct PriorityPane<Content: View>: View {
     let model: PrioritiesModel
     let drafts: PriorityDrafts
@@ -609,7 +722,7 @@ struct PriorityItemList: View {
                             day: day,
                             threads: model.threads(on: item, in: day),
                             hasComments: hasComments,
-                            canMoveToToday: model.todayRef.map { $0.pageID != day.pageID } ?? false,
+                            canMoveToToday: model.canMoveToToday(from: day),
                             photos: photos[item.id] ?? [],
                             uploads: uploads,
                             canAddPhotos: day.document.canAddPhotos(toItem: item.id),
@@ -660,10 +773,11 @@ struct PriorityErrorLabel: View {
 
 /// Every day under the folder, newest first and grouped by month, shown
 /// on the right. Picking one shows it on its own in the main pane; its menu
-/// opens it in Confluence or archives its page, asking first unless the
-/// page is blank.
+/// opens it in Confluence or archives its page (for Standup, takes its
+/// section off the page), asking first unless the day is blank.
 private struct PriorityDayList: View {
     let model: PrioritiesModel
+    let source: PrioritiesSource
 
     @Environment(SessionStore.self) private var session
     @Environment(\.openURL) private var openURL
@@ -682,6 +796,37 @@ private struct PriorityDayList: View {
     }
 
     var body: some View {
+        // The days end above the box, so none scroll behind it.
+        VStack(spacing: 0) {
+            dayList
+            Divider()
+            LaterDayEntry(model: model, source: source)
+        }
+        .confirmationDialog(
+            dialogTitle,
+            isPresented: Binding(get: { pendingArchive != nil }, set: { if !$0 { pendingArchive = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingArchive
+        ) { pending in
+            if pending.ref.isSection {
+                Button("Delete Day", role: .destructive) {
+                    Task { await model.archiveDay(pending.ref) }
+                }
+            } else {
+                Button("Archive Page") {
+                    Task { await model.archiveDay(pending.ref) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { pending in
+            Text(contents(of: pending.page) + (pending.ref.isSection
+                ? " Deleting takes its section off the \(source.title) page; the page's history in Confluence keeps it."
+                : " Archiving moves it to the space's archive in Confluence, where it can be restored."))
+        }
+    }
+
+    /// The days, newest first, grouped by month.
+    private var dayList: some View {
         List(selection: Binding(
             get: { model.selectedID },
             set: { id in if let id { Task { await model.select(id) } } }
@@ -692,7 +837,7 @@ private struct PriorityDayList: View {
                         HStack(spacing: 6) {
                             Text(ref.day.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))
                             Spacer(minLength: 4)
-                            if model.archivingPageIDs.contains(ref.pageID) {
+                            if model.archivingPageIDs.contains(ref.id) {
                                 ProgressView().controlSize(.mini)
                             } else if ref.title == model.todayTitle {
                                 Text("Today")
@@ -700,7 +845,7 @@ private struct PriorityDayList: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .tag(ref.pageID)
+                        .tag(ref.id)
                         .help(ref.title)
                         .contextMenu {
                             if let client = session.client {
@@ -709,10 +854,10 @@ private struct PriorityDayList: View {
                                 }
                             }
                             Divider()
-                            Button("Archive Page", systemImage: "archivebox") {
+                            Button(ref.isSection ? "Delete Day" : "Archive Page", systemImage: ref.isSection ? "trash" : "archivebox") {
                                 Task { await archive(ref) }
                             }
-                            .disabled(model.archivingPageIDs.contains(ref.pageID))
+                            .disabled(model.archivingPageIDs.contains(ref.id))
                         }
                     }
                 } header: {
@@ -724,19 +869,6 @@ private struct PriorityDayList: View {
             if model.isLoading && model.index.isEmpty {
                 ProgressView()
             }
-        }
-        .confirmationDialog(
-            "Archive the page for \(pendingArchive.map { $0.ref.day.formatted(.dateTime.weekday(.wide).month(.wide).day().year()) } ?? "this day")?",
-            isPresented: Binding(get: { pendingArchive != nil }, set: { if !$0 { pendingArchive = nil } }),
-            titleVisibility: .visible,
-            presenting: pendingArchive
-        ) { pending in
-            Button("Archive Page") {
-                Task { await model.archiveDay(pending.ref) }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { pending in
-            Text(contents(of: pending.page) + " Archiving moves it to the space's archive in Confluence, where it can be restored.")
         }
     }
 
@@ -751,12 +883,151 @@ private struct PriorityDayList: View {
         }
     }
 
+    private var dialogTitle: String {
+        let date = pendingArchive.map { $0.ref.day.formatted(.dateTime.weekday(.wide).month(.wide).day().year()) } ?? "this day"
+        return pendingArchive?.ref.isSection == true ? "Delete \(date)?" : "Archive the page for \(date)?"
+    }
+
     /// What a page that isn't blank has on it, for the warning.
     private func contents(of page: PriorityDay) -> String {
         let count = page.items.count
-        guard count > 0 else { return "The page isn't empty." }
-        let listed = "It lists \(count) \(count == 1 ? "priority" : "priorities")"
+        guard count > 0 else { return page.section == nil ? "The page isn't empty." : "The day isn't empty." }
+        let listed = "It lists \(count) \(count == 1 ? source.itemName : source.itemsName)"
         return page.openCount == 0 ? "\(listed), all done." : "\(listed), \(page.openCount) not done."
+    }
+}
+
+/// At the bottom of the day list: a priority (or topic) for a day still to
+/// come, picked from a calendar of later days. It starts that day when
+/// there's none yet; what's on screen stays, and Show opens the day.
+/// Folded away to its title until opened; open or folded, it stays so.
+private struct LaterDayEntry: View {
+    let model: PrioritiesModel
+    let source: PrioritiesSource
+
+    @AppStorage("laterDayEntryExpanded") private var isExpanded = false
+    @State private var date = LaterDayEntry.nextWorkday()
+    @State private var text = ""
+    @State private var isAdding = false
+    /// The day the last one went to, until another day is picked.
+    @State private var addedTo: Date?
+    @FocusState private var isFocused: Bool
+
+    /// The first day it can go to: tomorrow.
+    private static var tomorrow: Date {
+        let calendar = Calendar.current
+        return calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: Date()))!
+    }
+
+    /// Tomorrow, or Monday from a Friday or the weekend.
+    private static func nextWorkday() -> Date {
+        let calendar = Calendar.current
+        var day = tomorrow
+        while calendar.isDateInWeekend(day) { day = calendar.date(byAdding: .day, value: 1, to: day)! }
+        return day
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button(action: toggle) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .scaledFont(.caption.weight(.semibold))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    Text("Add to a Later Day")
+                        .scaledFont(.subheadline.weight(.semibold))
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(isExpanded ? "Hide" : "Add a \(source.itemName) to a day still to come, starting that day if it hasn't been")
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+            if isExpanded {
+                form
+                    .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, isExpanded ? 12 : 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .disabled(!model.canCreateDays)
+    }
+
+    /// Opens it with the cursor in the field, or folds it away.
+    private func toggle() {
+        withAnimation(.easeOut(duration: 0.15)) { isExpanded.toggle() }
+        if isExpanded {
+            DispatchQueue.main.async { isFocused = true }
+        } else {
+            isFocused = false
+        }
+    }
+
+    /// The day and the field, while it's open.
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                DatePicker("Day", selection: $date, in: Self.tomorrow..., displayedComponents: .date)
+                    .labelsHidden()
+                    .datePickerStyle(.compact)
+                    .onChange(of: date) { addedTo = nil }
+                Text(date.formatted(.dateTime.weekday(.wide)))
+                    .scaledFont(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .foregroundStyle(isFocused ? Color.accentColor : .secondary)
+                TextField("Add a \(source.itemName)…", text: $text)
+                    .textFieldStyle(.plain)
+                    .focused($isFocused)
+                    .linksPastedAddresses(in: $text)
+                    .onSubmit(add)
+                    .disabled(isAdding)
+                if isAdding {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.controlBackground))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(isFocused ? 0.45 : 0.22)))
+            if let addedTo {
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Added to \(addedTo.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))")
+                        .foregroundStyle(.secondary)
+                    Button("Show") { show(addedTo) }
+                        .linkButtonStyle()
+                }
+                .scaledFont(.caption)
+            }
+        }
+    }
+
+    /// Return: adds it, keeping what was typed if it didn't save.
+    private func add() {
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, !isAdding else { return }
+        let day = date
+        isAdding = true
+        Task {
+            let saved = await model.add(typed, toDay: day)
+            isAdding = false
+            guard saved else { return }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines) == typed { text = "" }
+            addedTo = day
+            isFocused = true
+        }
+    }
+
+    private func show(_ day: Date) {
+        guard let ref = model.ref(for: day) else { return }
+        Task { await model.select(ref.id) }
     }
 }
 
@@ -770,6 +1041,7 @@ private struct PrioritySearchResults: View {
     /// The search as typed.
     let text: String
     @Binding var order: PrioritySearchOrder
+    let source: PrioritiesSource
     let onOpen: (PriorityItem, PriorityDay) -> Void
 
     var body: some View {
@@ -794,7 +1066,7 @@ private struct PrioritySearchResults: View {
                 ScaledContentUnavailableView {
                     Label("No Results", systemImage: "magnifyingglass")
                 } description: {
-                    Text("No priorities match “\(text.trimmingCharacters(in: .whitespaces))”.")
+                    Text("No \(source.itemsName) match “\(text.trimmingCharacters(in: .whitespaces))”.")
                 }
             }
         }
@@ -803,7 +1075,7 @@ private struct PrioritySearchResults: View {
     private func header(count: Int, days: Int) -> some View {
         HStack(spacing: 8) {
             if count > 0 {
-                Text("\(count) \(count == 1 ? "priority" : "priorities") on \(days) \(days == 1 ? "day" : "days")")
+                Text("\(count) \(count == 1 ? source.itemName : source.itemsName) on \(days) \(days == 1 ? "day" : "days")")
                     .foregroundStyle(.secondary)
             }
             if model.isLoadingSearch {
@@ -1254,13 +1526,14 @@ private struct PriorityItemRow: View {
             .disabled(!item.canBeCommentedOn)
     }
 
-    /// Not for an item with comments, which stay on its page, nor one still
-    /// saving, which may be partway through a move already.
+    /// Not for an item with comments, which stay on its page (unless today
+    /// is a section of the same page), nor one still saving, which may be
+    /// partway through a move already.
     private var moveToTodayButton: some View {
         Button("Move to Today", systemImage: "arrow.uturn.forward") {
             Task { await model.moveToToday(item, from: day) }
         }
-        .disabled(hasComments || isBusy)
+        .disabled((hasComments && day.section == nil) || isBusy)
     }
 
     /// The item's text, or the field editing it.
@@ -1490,10 +1763,10 @@ private struct PriorityItemRow: View {
 /// A row is built again only when what it shows has changed. The closure it's
 /// handed and its freshly filtered threads never compared equal, so any change
 /// to a page built every row on the screen again. Its day matters only for
-/// which page its edits go to.
+/// which page (or section) its edits go to.
 extension PriorityItemRow: Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.item == b.item && a.day.pageID == b.day.pageID && a.threads == b.threads && a.hasComments == b.hasComments
+        a.item == b.item && a.day.id == b.day.id && a.threads == b.threads && a.hasComments == b.hasComments
             && a.canMoveToToday == b.canMoveToToday && a.isBusy == b.isBusy
             && a.photos == b.photos && a.uploads == b.uploads && a.canAddPhotos == b.canAddPhotos
             && a.highlight == b.highlight && a.isRevealed == b.isRevealed
@@ -2049,6 +2322,59 @@ private struct PriorityEditBorder: View {
         RoundedRectangle(cornerRadius: cornerRadius)
             .strokeBorder(Color.accentColor.opacity(0.40), lineWidth: 1)
             .allowsHitTesting(false)
+    }
+}
+
+/// A wavy rule across the pane with a label in the middle, like a chat
+/// app's "New" marker.
+private struct SquigglyDivider: View {
+    let title: String
+
+    /// White in dark mode; black in light mode, where white wouldn't show.
+    private static let color = Color.primary
+
+    var body: some View {
+        HStack(spacing: 12) {
+            wave
+            Text(title)
+                .scaledFont(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            wave
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    private var wave: some View {
+        Squiggle()
+            .stroke(Self.color, style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+            .frame(height: 4)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+/// A sine-like wave across its rect, peak to trough its height, with the
+/// wavelength stretched slightly so whole half-waves fill the width.
+nonisolated private struct Squiggle: Shape {
+    var wavelength: CGFloat = 9
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard rect.width > 0 else { return path }
+        let count = max(1, (rect.width / (wavelength / 2)).rounded())
+        let half = rect.width / count
+        // A quadratic curve peaks halfway to its control point.
+        let reach = rect.height
+        path.move(to: CGPoint(x: rect.minX, y: rect.midY))
+        for index in 0..<Int(count) {
+            let x = rect.minX + CGFloat(index) * half
+            let y = index.isMultiple(of: 2) ? rect.midY - reach : rect.midY + reach
+            path.addQuadCurve(to: CGPoint(x: x + half, y: rect.midY),
+                              control: CGPoint(x: x + half / 2, y: y))
+        }
+        return path
     }
 }
 

@@ -73,20 +73,43 @@ struct PrioritiesView: View {
     private var folderID: String? { source.locationID(from: folderInput) }
     private var search: PrioritySearch { PrioritySearch(searchText) }
 
+    /// Whether the day list is out, as a column on the Mac or a sheet on iOS.
+    private var isDayListOpen: Bool { showsDayList && folderID != nil }
+
     var body: some View {
         content
             .navigationTitle(source.title)
+            #if os(macOS)
+            // The Mac always puts a toolbar search field at the toolbar's
+            // trailing end, which is over the day list while that's open, so
+            // the field ran across both panes. While the list is open, the
+            // field at its top stands in. This one hangs off a background so
+            // that taking it away doesn't rebuild the days.
+            .background {
+                if !isDayListOpen {
+                    Color.clear
+                        .searchable(text: $searchText, prompt: source.searchPrompt)
+                        .searchFocused($isSearchFocused)
+                }
+            }
+            #else
             .searchable(text: $searchText, prompt: source.searchPrompt)
             .searchFocused($isSearchFocused)
+            #endif
             .onChange(of: searchText) { revealed = nil }
             // Every day is read for search when one starts.
             .task(id: search.isEmpty) {
                 if !search.isEmpty { await model.loadSearchDays() }
             }
-            .adaptiveInspector(isPresented: Binding(get: { showsDayList && folderID != nil }, set: { showsDayList = $0 })) {
-                PriorityDayList(model: model, source: source)
-                    .lockedWhileSaving(model.saving != nil)
-                    .inspectorColumnWidth(min: 180, ideal: 220, max: 320)
+            .adaptiveInspector(isPresented: Binding(get: { isDayListOpen }, set: { showsDayList = $0 })) {
+                VStack(spacing: 0) {
+                    #if os(macOS)
+                    DayListSearchField(text: $searchText, prompt: source.searchPrompt, isFocused: $isSearchFocused)
+                    #endif
+                    PriorityDayList(model: model, source: source)
+                        .lockedWhileSaving(model.saving != nil)
+                }
+                .inspectorColumnWidth(min: 180, ideal: 220, max: 320)
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -770,6 +793,46 @@ struct PriorityErrorLabel: View {
             .textSelection(.enabled)
     }
 }
+
+#if os(macOS)
+/// The search field at the top of the day list, standing in for the
+/// toolbar's while the list is open. Same text, so a search carries over
+/// when the list opens or closes.
+private struct DayListSearchField: View {
+    @Binding var text: String
+    let prompt: String
+    var isFocused: FocusState<Bool>.Binding
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .focused(isFocused)
+                // Esc clears it, as in the toolbar's field.
+                .onExitCommand { text = "" }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                    isFocused.wrappedValue = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.quaternary, in: Capsule())
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 8)
+    }
+}
+#endif
 
 /// Every day under the folder, newest first and grouped by month, shown
 /// on the right. Picking one shows it on its own in the main pane; its menu
